@@ -824,6 +824,177 @@ function buildFallbackStats() {
     ];
 }
 
+/**
+ * جلب التشكيلة الرسمية والبدلاء والمدرب مباشرة من API موقع YSScores
+ */
+async function fetchYSScoresLineup(matchCode, homeTeamName, awayTeamName) {
+    if (!matchCode) return null;
+    try {
+        const url = `https://www.ysscores.com/ar/match_lineup?match_code=${matchCode}`;
+        const res = await fetch(url, {
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                'X-Requested-With': 'XMLHttpRequest',
+                'Referer': `https://www.ysscores.com/ar/match/${matchCode}`
+            }
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data || !data.info) return null;
+
+        const homeTeamId = String(data.info.home_team);
+        const awayTeamId = String(data.info.away_team);
+
+        const extractPlayers = (teamObj) => {
+            if (!teamObj || typeof teamObj !== 'object') return [];
+            const players = [];
+            const posOrder = ['G', 'D', 'M', 'F', 'S'];
+            for (const posKey of posOrder) {
+                const group = teamObj[posKey];
+                if (group && typeof group === 'object') {
+                    for (const item of Object.values(group)) {
+                        if (item && item.player) {
+                            players.push({
+                                name: item.player.title || 'لاعب',
+                                pos: item.player.position || (posKey === 'G' ? 'حارس مرمى' : posKey === 'D' ? 'مدافع' : posKey === 'M' ? 'خط وسط' : 'مهاجم'),
+                                num: item.player.player_number ? String(item.player.player_number) : String(players.length + 1),
+                                photo: item.player.image || 'https://a.espncdn.com/combiner/i?img=/i/headshots/soccer/players/full/default.png&w=96&h=96',
+                                captain: !!item.player.captain
+                            });
+                        }
+                    }
+                }
+            }
+            return players;
+        };
+
+        const extractBench = (subsObj) => {
+            if (!subsObj) return [];
+            const bench = [];
+            const list = Array.isArray(subsObj) ? subsObj : (subsObj.sub || Object.values(subsObj));
+            for (const item of list) {
+                if (item && item.player) {
+                    bench.push({
+                        name: item.player.title || 'لاعب بديل',
+                        pos: item.player.position || 'بديل',
+                        num: item.player.player_number ? String(item.player.player_number) : String(bench.length + 12),
+                        photo: item.player.image || 'https://a.espncdn.com/combiner/i?img=/i/headshots/soccer/players/full/default.png&w=96&h=96'
+                    });
+                }
+            }
+            return bench;
+        };
+
+        const homeStarters = extractPlayers(data.lineup && data.lineup[homeTeamId]);
+        const awayStarters = extractPlayers(data.lineup && data.lineup[awayTeamId]);
+
+        const homeSubs = extractBench(data.substitutions && data.substitutions[homeTeamId]);
+        const awaySubs = extractBench(data.substitutions && data.substitutions[awayTeamId]);
+
+        if (homeStarters.length === 0 && awayStarters.length === 0) {
+            return null;
+        }
+
+        return {
+            home: {
+                team: homeTeamName,
+                formation: data.info.home_formation || '4-3-3',
+                coach: data.info.home_coach ? { name: data.info.home_coach.title, photo: data.info.home_coach.image } : null,
+                is_probable: false,
+                starters: homeStarters,
+                bench: homeSubs
+            },
+            away: {
+                team: awayTeamName,
+                formation: data.info.away_formation || '4-3-3',
+                coach: data.info.away_coach ? { name: data.info.away_coach.title, photo: data.info.away_coach.image } : null,
+                is_probable: false,
+                starters: awayStarters,
+                bench: awaySubs
+            }
+        };
+    } catch (e) {
+        console.warn('YSScores lineup fetch error:', e.message);
+        return null;
+    }
+}
+
+/**
+ * جلب الإحصائيات الدقيقة للمباراة من YSScores
+ */
+async function fetchYSScoresStatistics(matchCode, rawHtml = '') {
+    const statsList = [];
+    const seenStats = new Set();
+
+    // 1) جلب إحصائيات مفصلة من endpoint get_match_statics
+    if (matchCode) {
+        try {
+            const statsUrl = `https://www.ysscores.com/ar/get_match_statics?match_id=${matchCode}`;
+            const res = await fetch(statsUrl, {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'Referer': `https://www.ysscores.com/ar/match/${matchCode}`
+                }
+            });
+            if (res.ok) {
+                const html = await res.text();
+                // نسبة الاستحواذ
+                const possMatch = html.match(/class=["'][^"']*team-item team-a[^"']*["']>\s*(\d+)[\s\S]*?progress-value["']>([^<]+)<[\s\S]*?class=["'][^"']*team-item team-b[^"']*["']>\s*(\d+)/i);
+                if (possMatch) {
+                    seenStats.add('الاستحواذ');
+                    statsList.push({
+                        title: 'الاستحواذ',
+                        home: `${possMatch[1].trim()}%`,
+                        away: `${possMatch[3].trim()}%`
+                    });
+                }
+
+                // بقية الإحصائيات (التسديدات، الركنيات، الأخطاء، التمريرات، التسلل...)
+                const stateItems = [...html.matchAll(/<div class="progress-state-item">[\s\S]*?<span>([^<]+)<\/span>\s*<span class="title">([^<]+)<\/span>\s*<span>([^<]+)<\/span>/gi)];
+                for (const it of stateItems) {
+                    const title = cleanHtmlText(it[2]);
+                    const home = cleanHtmlText(it[1]);
+                    const away = cleanHtmlText(it[3]);
+                    if (title && !seenStats.has(title)) {
+                        seenStats.add(title);
+                        statsList.push({ title, home, away });
+                    }
+                }
+            }
+        } catch (e) {
+            console.warn('YSScores stats endpoint warning:', e.message);
+        }
+    }
+
+    // 2) إذا لم نجد إحصائيات من الـ endpoint، نقرأ من الـ HTML الأصلي للمباراة
+    if (statsList.length === 0 && rawHtml) {
+        const possMatch = rawHtml.match(/class=["'][^"']*team-item team-a[^"']*["']>\s*(\d+)[\s\S]*?class=["'][^"']*stats-text-item poss-row[^"']*["'][\s\S]*?class=["'][^"']*team-item team-b[^"']*["']>\s*(\d+)/i);
+        if (possMatch) {
+            statsList.push({
+                title: 'الاستحواذ',
+                home: `${possMatch[1].trim()}%`,
+                away: `${possMatch[2].trim()}%`
+            });
+            seenStats.add('الاستحواذ');
+        }
+
+        const statsRegex = /<div class="stats-text-item[^"]*">\s*<span>([\s\S]*?)<\/span>\s*<span class="title">([\s\S]*?)<\/span>\s*<span>([\s\S]*?)<\/span>/gi;
+        let stMatch;
+        while ((stMatch = statsRegex.exec(rawHtml)) !== null) {
+            const homeVal = cleanHtmlText(stMatch[1]);
+            const statTitle = cleanHtmlText(stMatch[2]);
+            const awayVal = cleanHtmlText(stMatch[3]);
+            if (statTitle && !seenStats.has(statTitle)) {
+                seenStats.add(statTitle);
+                statsList.push({ title: statTitle, home: homeVal, away: awayVal });
+            }
+        }
+    }
+
+    return statsList;
+}
+
 function buildFallbackLineup(homeTeam, awayTeam) {
     return {
         home: {
@@ -1214,11 +1385,34 @@ async function getFullMatchDetails(matchId) {
     }
 
     // إذا كانت المباراة من YSScores
-    if (baseMatch && baseMatch.match_url) {
+    const rawMatchCode = (baseMatch && baseMatch.raw_id) || matchId.replace(/^ys-/, '');
+    if (baseMatch && (baseMatch.match_url || rawMatchCode)) {
         try {
-            const res = await fetch(baseMatch.match_url, { headers: BROWSER_HEADERS });
-            if (res.ok) {
-                const html = await res.text();
+            let html = '';
+            if (baseMatch.match_url) {
+                const res = await fetch(baseMatch.match_url, { headers: BROWSER_HEADERS });
+                if (res.ok) {
+                    html = await res.text();
+                }
+            }
+
+            // 1. جلب التشكيلة الرسمية والبدلاء والمدرب مباشرة من API
+            let lineups = null;
+            if (rawMatchCode) {
+                lineups = await fetchYSScoresLineup(rawMatchCode, baseMatch.home_team, baseMatch.away_team);
+            }
+            if (!lineups || (!lineups.home?.starters?.length && !lineups.away?.starters?.length)) {
+                lineups = buildFallbackLineup(baseMatch.home_team, baseMatch.away_team);
+            }
+
+            // 2. جلب الإحصائيات الدقيقة الكاملة
+            let statsList = [];
+            if (rawMatchCode) {
+                statsList = await fetchYSScoresStatistics(rawMatchCode, html);
+            }
+            if (!statsList || statsList.length === 0) {
+                statsList = buildFallbackStats();
+            }
 
                 const infoList = [];
                 const seenInfoTitles = new Set();
@@ -1233,19 +1427,6 @@ async function getFullMatchDetails(matchId) {
                     }
                 }
 
-                const statsList = [];
-                const seenStats = new Set();
-                const statsRegex = /<div class="stats-text-item[^"]*">\s*<span>([\s\S]*?)<\/span>\s*<span class="title">([\s\S]*?)<\/span>\s*<span>([\s\S]*?)<\/span>/gi;
-                let stMatch;
-                while ((stMatch = statsRegex.exec(html)) !== null) {
-                    const homeVal = cleanHtmlText(stMatch[1]);
-                    const statTitle = cleanHtmlText(stMatch[2]);
-                    const awayVal = cleanHtmlText(stMatch[3]);
-                    if (statTitle && !seenStats.has(statTitle)) {
-                        seenStats.add(statTitle);
-                        statsList.push({ title: statTitle, home: homeVal, away: awayVal });
-                    }
-                }
 
                 let eventsList = [];
                 const seenEventIds = new Set();
@@ -1294,15 +1475,19 @@ async function getFullMatchDetails(matchId) {
 
                 const detailed = {
                     ...baseMatch,
-                    info: infoList,
-                    stats: statsList.length > 0 ? statsList : buildFallbackStats(),
+                    info: infoList.length > 0 ? infoList : [
+                        { title: 'البطولة', content: baseMatch.competition },
+                        { title: 'ملعب اللقاء', content: 'استاد معتمد' },
+                        { title: 'حالة المباراة', content: baseMatch.status_text || 'جارية / مجدولة' },
+                        { title: 'التغطية المباشرة', content: 'شبكة KoraTime الرياضية' }
+                    ],
+                    stats: statsList,
                     events: eventsList,
-                    lineups: buildFallbackLineup(baseMatch.home_team, baseMatch.away_team),
+                    lineups: lineups,
                     poll
                 };
                 matchDetailsCache.set(matchId, detailed);
                 return detailed;
-            }
         } catch (e) {
             console.warn(`Failed to scrape match details for ${matchId}:`, e.message);
         }
