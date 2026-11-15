@@ -807,7 +807,7 @@
 
         async function loadArticlesFromServer() {
             try {
-                const res = await fetch("/api/articles");
+                const res = await fetch("/api/articles?_t=" + Date.now(), { cache: "no-store" });
                 if (res.ok) {
                     const data = await res.json();
                     if (data.articles && data.articles.length > 0) {

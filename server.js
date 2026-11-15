@@ -643,11 +643,18 @@ async function syncAllNewsFromYSScores(maxNew = 6, maxPages = 5) {
     console.log('🔄 [Auto-Sync] جاري فحص وسحب أحدث الأخبار الرياضية الموسعة من YSScores...');
     const links = await fetchYSScoresArticleLinks(maxPages);
     const existingArticles = loadArticles();
-    const existingIds = new Set(existingArticles.map(a => a.id));
+    const existingIds = new Set(existingArticles.map(a => Number(a.id)));
+    const existingUrls = new Set(existingArticles.map(a => a.original_url).filter(Boolean));
+    const existingTitles = new Set(existingArticles.map(a => (a.original_title || a.title || '').replace(/[^\u0600-\u06FFa-zA-Z0-9]/g, '').trim()));
 
-    // استبعاد المقالات غير المرغوب فيها (مثل تحميل التطبيقات)
+    // استبعاد المقالات غير المرغوب فيها ومنع أي تكرار بالـ ID أو الرابط أو العنوان
     const newLinks = links.filter(item => {
-        if (existingIds.has(item.newsId)) return false;
+        if (existingIds.has(Number(item.newsId))) return false;
+        if (item.url && existingUrls.has(item.url)) return false;
+        if (item.title) {
+            const cleanT = item.title.replace(/[^\u0600-\u06FFa-zA-Z0-9]/g, '').trim();
+            if (cleanT && existingTitles.has(cleanT)) return false;
+        }
         const title = (item.title || '').toLowerCase();
         if (title.includes('تحميل تطبيق') || title.includes('يلا شووت') || title.includes('يلا شوت') || title.includes('تطبيق يلا') || title.includes('apk')) {
             return false;
@@ -691,9 +698,12 @@ async function syncAllNewsFromYSScores(maxNew = 6, maxPages = 5) {
 
     const validNew = scrapedResults.filter(Boolean);
     for (const processed of validNew) {
-        if (!existingIds.has(processed.id)) {
+        const procId = Number(processed.id);
+        const cleanT = (processed.original_title || processed.title || '').replace(/[^\u0600-\u06FFa-zA-Z0-9]/g, '').trim();
+        if (!existingIds.has(procId) && (!cleanT || !existingTitles.has(cleanT))) {
             existingArticles.unshift(processed); // وضع الجديد في أول القائمة
-            existingIds.add(processed.id);
+            existingIds.add(procId);
+            if (cleanT) existingTitles.add(cleanT);
             addedCount++;
         }
     }
@@ -1794,10 +1804,11 @@ const requestHandler = async (req, res) => {
                 }));
             }
 
-            // للزوار والمستخدمين العاديين: إرجاع المقالات فوراً بدون أي تأخير لضمان سرعة الصفحة
+            // للزوار والمستخدمين العاديين: إرجاع المقالات فوراً بدون أي تأخير مع منع الكاش القديم
             res.writeHead(200, {
                 'Content-Type': 'application/json; charset=utf-8',
-                'Access-Control-Allow-Origin': '*'
+                'Access-Control-Allow-Origin': '*',
+                'Cache-Control': 'no-cache, no-store, must-revalidate, max-age=0'
             });
             return res.end(JSON.stringify({ count: articles.length, articles }));
         }
